@@ -1,0 +1,19 @@
+[project]
+name = "todos-telegram"
+version = "0.1.0"
+description = "Local read-only Telegram tools for a personal todo assistant"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "telethon>=1.42,<2",
+    "mcp>=1.20,<2",
+    "aiohttp>=3.12,<4",
+    "qrcode[pil]>=8,<9",
+]
+
+[project.scripts]
+telegram-todos-mcp = "todos_telegram.server:main"
+telegram-todos-login = "todos_telegram.auth:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
