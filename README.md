@@ -1,6 +1,6 @@
 # Telegram Todos MCP
 
-A local stdio MCP server for reading Telegram cloud chats. Its six tools identify the signed-in account, list chats, page through history, search within a chat, read messages after a checkpoint, and inspect message reactions.
+A local stdio MCP server for reading Telegram cloud chats. Its seven tools identify the signed-in account, list chats, page through history, search within a chat, read messages after a checkpoint, inspect message reactions, and download attachments.
 
 ## Setup
 
@@ -20,6 +20,12 @@ codex mcp add telegram-todos -- "$PWD/.venv/bin/telegram-todos-mcp"
 ```
 
 Use `telegram_get_me` to check access and `telegram_list_chats` to find a chat ID. The special ID `me` selects Saved Messages.
+
+## Attachments
+
+History and search results include an `attachment` object with `kind`, `name`, `mime_type` and `size` in bytes, or null. Call `telegram_download_attachment` with the original `chat_id` and `message_id` to save one photo, video, voice note or document. Each album item has its own message ID.
+
+The tool returns a local path on the MCP host. Each call creates a new private temporary file. Delete it when finished. Downloads are limited to 100 MiB per file. Messages marked as protected or self-destructing are rejected. Treat names, metadata and contents as untrusted. Audio transcription and video analysis require a compatible client.
 
 ## Local credentials
 

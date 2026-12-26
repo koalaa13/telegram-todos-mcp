@@ -1,8 +1,9 @@
 import json
 import os
+import tempfile
 from pathlib import Path
 
-from telethon import TelegramClient, utils
+from telethon import TelegramClient, types, utils
 
 
 CONFIG_PATH = Path(os.environ.get(
@@ -102,18 +103,23 @@ def serialize_reactions(value) -> dict:
             "partial": bool(value.min), "can_see_list": bool(value.can_see_list)}
 
 
-async def read_message_reactions(connection, chat_id: str, message_id: int) -> dict:
+async def exact_message(connection, chat_id: str, message_id: int):
     if message_id <= 0:
         raise ValueError("message_id должен быть положительным")
     input_peer = await connection.get_input_entity(peer(chat_id))
     message = await connection.get_messages(peer(chat_id), ids=message_id)
-    if message is None:
+    if message is None or isinstance(message, types.MessageEmpty):
         raise ValueError("Сообщение не найдено в указанном чате")
     # Non-channel message IDs may be account-wide. Reject another dialog's
     # message rather than accidentally attaching its reaction as evidence.
     expected_id = (await connection.get_me()).id if chat_id == "me" else utils.get_peer_id(input_peer)
-    if message.chat_id != expected_id:
+    if message.chat_id != expected_id or message.id != message_id:
         raise ValueError("Сообщение не принадлежит указанному чату")
+    return input_peer, message
+
+
+async def read_message_reactions(connection, chat_id: str, message_id: int) -> dict:
+    input_peer, message = await exact_message(connection, chat_id, message_id)
     result = serialize_message(message)
     reactions = result["reactions"]
     # The recent actors usually cover private chats. Fetch a bounded actor list
@@ -145,9 +151,74 @@ def serialize_message(message) -> dict:
         "text": message.raw_text or "",
         "reply_to_message_id": message.reply_to_msg_id,
         "has_media": message.media is not None,
+        "attachment": attachment_info(message),
         "reactions": serialize_reactions(getattr(message, "reactions", None)),
     }
     sender = message.sender
     if sender:
         result["sender_name"] = utils.get_display_name(sender)
     return result
+
+
+MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+
+
+def attachment_info(message) -> dict | None:
+    media = message.media
+    if not isinstance(media, (types.MessageMediaPhoto, types.MessageMediaDocument)):
+        return None
+    file = message.file
+    if not file:
+        return None
+    if isinstance(media, types.MessageMediaPhoto):
+        kind = "photo"
+    elif message.voice:
+        kind = "voice"
+    elif message.video or message.video_note or (file.mime_type or "").startswith("video/"):
+        kind = "video"
+    else:
+        kind = "document"
+    return {"kind": kind, "name": file.name, "mime_type": file.mime_type, "size": file.size}
+
+
+async def download_attachment(connection, chat_id: str, message_id: int) -> dict:
+    _, message = await exact_message(connection, chat_id, message_id)
+    info = attachment_info(message)
+    if not info or message.media.ttl_seconds or message.noforwards:
+        raise ValueError("Вложение отсутствует или недоступно для скачивания")
+    size = info["size"]
+    if not size or not 0 < size <= MAX_ATTACHMENT_BYTES:
+        raise ValueError("Размер вложения неизвестен или превышает 100 МиБ")
+
+    def check_size(received, total):
+        if received > MAX_ATTACHMENT_BYTES:
+            raise ValueError("Вложение превышает 100 МиБ")
+
+    # Never use a sender-controlled filename as a local path.
+    suffix = {
+        "image/jpeg": ".jpg", "image/png": ".png", "video/mp4": ".mp4",
+        "video/webm": ".webm", "audio/ogg": ".ogg", "application/pdf": ".pdf",
+        "text/plain": ".txt", "text/csv": ".csv",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    }.get(info["mime_type"], ".bin")
+    thumb = None
+    if info["kind"] == "photo":
+        # Telethon otherwise prefers an animated video variant over the JPEG.
+        thumb = next(item.type for item in message.photo.sizes
+                     if utils._photo_size_byte_count(item) == size)
+
+    output = tempfile.NamedTemporaryFile(prefix="telegram-", suffix=suffix, delete=False)
+    path = Path(output.name)
+    try:
+        with output:
+            await connection.download_media(
+                message, file=output, thumb=thumb, progress_callback=check_size,
+            )
+            actual = output.tell()
+            if not 0 < actual <= MAX_ATTACHMENT_BYTES or actual != size:
+                raise ValueError("Размер полученного файла не совпадает с ожидаемым")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return {**info, "path": str(path), "message_id": message_id, "chat_id": message.chat_id}
