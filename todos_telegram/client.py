@@ -1,9 +1,19 @@
 import json
 import os
+import socket
 import tempfile
 from pathlib import Path
 
-from telethon import TelegramClient, types, utils
+from telethon import TelegramClient, errors, types, utils
+
+
+class LoginRequired(RuntimeError):
+    pass
+
+
+AUTH_ERRORS = (LoginRequired, errors.UnauthorizedError, errors.AuthKeyDuplicatedError, errors.AuthKeyNotFound)
+NETWORK_ERRORS = (ConnectionError, TimeoutError, socket.gaierror, errors.TimedOutError)
+LOGIN_REQUIRED = "Telegram: нужен вход через telegram-todos-login"
 
 
 CONFIG_PATH = Path(os.environ.get(
@@ -49,14 +59,14 @@ def make_readonly_client() -> TelegramClient:
 
     path = STATE_DIR / "account.session"
     if not path.is_file():
-        raise RuntimeError("Telegram: нужен вход через telegram-todos-login")
+        raise RuntimeError(LOGIN_REQUIRED)
     session = MemorySession()
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute("SELECT dc_id,server_address,port,auth_key FROM sessions").fetchone()
         # Telethon 1.x MemorySession uses five fields for each cached peer.
         session._entities.update(db.execute("SELECT id, hash, username, phone, name FROM entities"))
     if not row or not row[3]:
-        raise RuntimeError("Нет сохранённой Telegram-сессии")
+        raise RuntimeError(LOGIN_REQUIRED)
     session.set_dc(row[0], row[1], row[2])
     session.auth_key = AuthKey(row[3])
     config = json.loads(CONFIG_PATH.read_text())
@@ -103,6 +113,13 @@ def serialize_reactions(value) -> dict:
             "partial": bool(value.min), "can_see_list": bool(value.can_see_list)}
 
 
+async def authorized_user(connection):
+    me = await connection.get_me()
+    if me is None:
+        raise LoginRequired(LOGIN_REQUIRED)
+    return me
+
+
 async def exact_message(connection, chat_id: str, message_id: int):
     if message_id <= 0:
         raise ValueError("message_id должен быть положительным")
@@ -112,7 +129,10 @@ async def exact_message(connection, chat_id: str, message_id: int):
         raise ValueError("Сообщение не найдено в указанном чате")
     # Non-channel message IDs may be account-wide. Reject another dialog's
     # message rather than accidentally attaching its reaction as evidence.
-    expected_id = (await connection.get_me()).id if chat_id == "me" else utils.get_peer_id(input_peer)
+    if chat_id == "me":
+        expected_id = (await authorized_user(connection)).id
+    else:
+        expected_id = utils.get_peer_id(input_peer)
     if message.chat_id != expected_id or message.id != message_id:
         raise ValueError("Сообщение не принадлежит указанному чату")
     return input_peer, message
@@ -134,6 +154,8 @@ async def read_message_reactions(connection, chat_id: str, message_id: int) -> d
             reactions["actors_complete"] = (
                 not actors.next_offset and len(actors.reactions) >= actors.count
             )
+        except AUTH_ERRORS + NETWORK_ERRORS:
+            raise
         except Exception as exc:
             reactions["actors_complete"] = False
             reactions["actor_lookup_error"] = type(exc).__name__
